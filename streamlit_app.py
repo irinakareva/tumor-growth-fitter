@@ -32,7 +32,11 @@ from run_sampling_design import (
 )
 
 
-st.set_page_config(page_title="Tumor Growth Model Fitter", layout="wide")
+st.set_page_config(
+    page_title="Tumor Growth Model Fitter",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
 MODEL_ORDER = [
     "Logistic",
@@ -237,6 +241,107 @@ def run_advanced_design(table, results, objective, mode, n_sim, refit_maxiter, t
     return pd.DataFrame(rows), model_names
 
 
+
+
+def plot_observed_data(table: np.ndarray):
+    """Simple observed-data plot for collapsed input preview."""
+    t_obs, y_obs = flatten_replicate_table(table)
+    fig, ax = plt.subplots(figsize=(8.5, 4.5))
+    ax.scatter(t_obs, y_obs, s=34, alpha=0.72)
+    df = pd.DataFrame({"time": t_obs, "volume": y_obs}).dropna()
+    if not df.empty:
+        med = df.groupby("time", as_index=False)["volume"].median().sort_values("time")
+        ax.plot(med["time"], med["volume"], linewidth=2, label="median by time")
+        ax.legend(fontsize=8)
+    ax.set_xlabel("Time")
+    ax.set_ylabel("Tumor volume")
+    ax.set_title("Observed tumor volumes")
+    fig.tight_layout()
+    return fig
+
+
+def _fmt_delta(x) -> str:
+    try:
+        if not np.isfinite(float(x)):
+            return "NA"
+        return f"{float(x):.3g}"
+    except Exception:
+        return "NA"
+
+
+def make_rmse_diagnostic(summary) -> str:
+    """Phrase RMSE as a diagnostic, not as a second winner."""
+    best = getattr(summary, "best_model", None)
+    rmse_best = getattr(summary, "rmse_best_model", None)
+    if best and rmse_best and best == rmse_best:
+        return f"<strong>RMSE diagnostic:</strong> RMSE agrees with the AICc-supported model ({best})."
+    if best and rmse_best:
+        return (
+            f"<strong>RMSE diagnostic:</strong> {rmse_best} has the lowest RMSE, but {best} is the primary supported model "
+            "after accounting for model complexity with AICc."
+        )
+    return "<strong>RMSE diagnostic:</strong> RMSE is shown below as a fit-error diagnostic, not as the primary model-support criterion."
+
+
+def make_biological_interpretation_text(summary, results) -> tuple[str, str]:
+    """Return interpretation and caveat text for the headline card."""
+    specs = make_model_specs()
+    best = getattr(summary, "best_model", None) or (results[0].model if results else "the top-ranked model")
+    interpretation = specs[best].interpretation if best in specs else "Interpretation unavailable for this model."
+    tier1 = getattr(summary, "tier1", []) or []
+    data_limitations = getattr(summary, "data_limitations", []) or []
+    if len(tier1) > 1:
+        models = ", ".join(m for m, _ in tier1)
+        caveat = (
+            f"<strong>Caveat:</strong> Interpretation is conditional because more than one model has comparable AICc support "
+            f"({models}). The data do not uniquely identify one biological mechanism."
+        )
+    elif data_limitations:
+        caveat = "<strong>Caveat:</strong> The current heuristics flagged data limitations; see the caveats section below before treating this as mechanistic evidence."
+    else:
+        caveat = "<strong>Caveat:</strong> This is a model-support summary, not a definitive biological diagnosis."
+    return interpretation, caveat
+
+
+def card_markdown(title: str, body: str, tone: str = "neutral"):
+    colors = {
+        "neutral": ("#eef4ff", "#d6e4ff", "#17324d"),
+        "success": ("#edf8f0", "#cfead6", "#14351f"),
+        "warning": ("#fff7e6", "#f2d49b", "#4a3210"),
+    }
+    bg, border, text = colors.get(tone, colors["neutral"])
+    html = f"""
+<div style="background:{bg}; border:1px solid {border}; border-radius:12px; padding:18px 20px; margin:10px 0 18px 0; color:{text};">
+  <div style="font-size:1.05rem; font-weight:700; margin-bottom:0.5rem;">{title}</div>
+  <div style="font-size:0.98rem; line-height:1.45; white-space:pre-wrap;">{body}</div>
+</div>
+"""
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def make_sampling_recommendation(summary, sampling) -> tuple[str, str, str]:
+    """Return headline, reason, tone for fast-vs-slower sampling recommendation."""
+    if summary is None:
+        return "Sampling design recommendation unavailable", "Run the model fitting first.", "neutral"
+    rmse_disagrees = bool(getattr(summary, "rmse_disagrees_with_aicc", False))
+    tier1 = getattr(summary, "tier1", []) or []
+    confidence = str(getattr(summary, "confidence", "")).lower()
+    urgency = sampling.get("urgency", "") if sampling else ""
+    ambiguous = len(tier1) > 1 or "low" in confidence or rmse_disagrees or urgency in ("high", "moderate")
+    if ambiguous:
+        reasons = []
+        if len(tier1) > 1:
+            reasons.append("multiple models have comparable AICc support")
+        if "low" in confidence:
+            reasons.append(f"confidence is {getattr(summary, 'confidence', 'low')}")
+        if rmse_disagrees:
+            reasons.append("RMSE and AICc identify different preferred models")
+        if urgency in ("high", "moderate"):
+            reasons.append("the quick sampling heuristic suggests additional discrimination would be useful")
+        reason = "; ".join(reasons) if reasons else "model support is not clearly separated"
+        return "<strong>Recommendation:</strong> Run the slower refit-based sampling design if sampling decisions matter.", f"<strong>Reason:</strong> {reason}.", "warning"
+    return "<strong>Recommendation:</strong> Fast sampling design is sufficient for now.", "<strong>Reason:</strong> The primary model is well separated under the current AICc-based objective, so the quick fixed-curve design is adequate for an initial recommendation.", "success"
+
 def initialize_state():
     if "table" not in st.session_state:
         st.session_state.table = None
@@ -253,213 +358,325 @@ def initialize_state():
 initialize_state()
 
 st.title("Tumor Growth Model Fitter")
-st.caption("Local Python interface. Fits all five manuscript/Table 1 candidate models by default and reports ambiguity, data limitations, and sampling suggestions.")
-
-with st.expander("About this tool / methods", expanded=False):
-    st.markdown(r"""
-### Purpose
-This tool implements the growth-curve comparison proposed in the Kareva & Karev manuscript: use the curve class that best describes observed population/tumor growth to generate hypotheses about the underlying population structure. The manuscript compared standard and nonstandard growth laws and linked them to possible biological interpretations, including monomorphic vs polymorphic populations, density- vs frequency-dependent growth, and dependence on external resources.
-
-### Candidate models fit by default
-All five manuscript/Table 1 candidate models are fit by default, with no pre-filtering:
-
-1. **Logistic** — saturating growth; if interpreted as polymorphic, compatible with frequency-dependent growth under a shared external resource.
-2. **Gompertz** — decelerating growth; often interpreted as more consistent with monomorphic/clonally converged growth or quiescence/proliferation switching.
-3. **Hyperbolic–exponential** — polymorphic independent Malthusian clones with truncated-exponential growth-rate distribution; dormancy-like slow phase followed by rapid expansion.
-4. **Exponential–linear** — polymorphic frequency-dependent F-model with uniformly shared external resource; phenomenologically close to Simeoni-style exponential-to-linear growth.
-5. **Three-stage** — exponential-like → linear-like → saturation, using the same F-model/truncated-exponential structure with a bounded resource term.
-
-### What the settings mean
-- **Residual objective = log**: fits proportional/multiplicative error; usually a good default for tumor volume.
-- **Residual objective = raw**: fits absolute volume error; large tumors dominate the fit.
-- **Residual objective = relative**: fits fractional error; similar intent to log but computed differently.
-- **Global optimizer iterations**: larger values search parameter space more thoroughly but take longer.
-- **ΔAICc cutoff for sampling suggestions**: controls which top models are treated as relevant competitors when suggesting future sampling.
-
-### How to interpret output
-The result is **not** a definitive biological diagnosis. It is a model-support summary: best supported among tested models, comparable alternatives, data limitations, and conditional biological interpretations. If multiple models are in Tier 1, the data are not sufficient to assign a single mechanism.
-
-### Sampling suggestions
-The quick suggestion is heuristic: it projects the top competing models forward and marks future times where they separate most on log-volume scale. The slower option simulates future measurements and optionally refits models; it is closer to a model-discrimination design calculation.
-""")
+st.caption("Local Python interface for comparing tumor-growth models, interpreting model support, and suggesting follow-up sampling.")
 
 with st.sidebar:
-    st.header("Run settings")
-    objective = st.selectbox("Residual objective", ["log", "raw", "relative"], index=0,
-                             help="Log is usually a good default for tumor-volume data with multiplicative error.")
-    maxiter = st.slider("Global optimizer iterations", 0, 80, 20, 5,
-                        help="Higher is slower. Start with 20 for real data; 0 is useful only for synthetic/debug tests.")
+    st.header("Advanced run settings")
+    objective = st.selectbox(
+        "Residual objective",
+        ["log", "raw", "relative"],
+        index=0,
+        help="Log is usually a good default for tumor-volume data with multiplicative error.",
+    )
+    maxiter = st.slider(
+        "Global optimizer iterations",
+        0,
+        80,
+        20,
+        5,
+        help="Higher is slower. Start with 20 for real data; 0 is useful only for synthetic/debug tests.",
+    )
     seed = st.number_input("Random seed", value=1, min_value=0, step=1)
-    sampling_delta = st.slider("Models included in quick sampling suggestion: ΔAICc cutoff", 2.0, 10.0, 4.0, 0.5)
+    sampling_delta = st.slider(
+        "Models included in quick sampling suggestion: ΔAICc cutoff",
+        2.0,
+        10.0,
+        4.0,
+        0.5,
+    )
     st.divider()
-    st.markdown("**Advanced design**")
-    adv_mode = st.radio("Advanced sampling mode", ["fixed", "refit"], index=0,
-                        help="fixed is faster; refit is slower and closer to simulation/refit design.")
+    st.markdown("**Advanced sampling design**")
+    adv_mode = st.radio(
+        "Advanced sampling mode",
+        ["fixed", "refit"],
+        index=0,
+        help="Fixed is faster; refit is slower and closer to simulation/refit design.",
+    )
     adv_nsim = st.slider("Advanced simulations", 5, 100, 20, 5)
     adv_refit_iter = st.slider("Refit iterations for advanced/refit mode", 0, 20, 5, 1)
 
-st.header("Step 1. Load tumor growth data")
-load_tab, paste_tab, ex_tab = st.tabs(["Upload formatted data", "Paste formatted data", "Examples"])
+nav_options = ["Data input", "Results", "All outputs", "Sampling recommendations", "Model details", "About"]
+data_tab, results_tab, all_outputs_tab, sampling_tab, details_tab, about_tab = st.tabs(nav_options)
 
-with load_tab:
-    st.markdown("Preferred format: first column = time; remaining columns = replicate tumor measurements.")
-    uploaded = st.file_uploader("Upload CSV, TSV, TXT, XLSX, or XLS", type=["csv", "tsv", "txt", "xlsx", "xls"])
-    if uploaded is not None:
-        try:
-            table = parse_uploaded_file(uploaded)
-            st.session_state.table = table
-            st.success(f"Loaded {table.shape[0]} time rows and {table.shape[1]-1} measurement columns.")
-        except Exception as e:
-            st.error(f"Could not parse file: {e}")
+with data_tab:
+    st.subheader("Load tumor growth data")
+    input_mode = st.radio(
+        "Choose input type",
+        [
+            "Upload formatted data",
+            "Paste formatted data",
+            "Examples",
+            "Upload raw spreadsheet for vehicle/control tumor-volume extraction",
+        ],
+        horizontal=False,
+    )
 
-with paste_tab:
-    default_text = "time\trep1\trep2\n0\t10\t12\n5\t30\t28\n10\t80\t95"
-    text = st.text_area("Paste table", value=default_text, height=180)
-    if st.button("Use pasted data"):
-        try:
-            table = parse_text_table(text)
-            st.session_state.table = table
-            st.success(f"Loaded {table.shape[0]} time rows and {table.shape[1]-1} measurement columns.")
-        except Exception as e:
-            st.error(f"Could not parse pasted data: {e}")
+    if input_mode == "Upload formatted data":
+        st.markdown("**Preferred format:** first column = time; remaining columns = replicate tumor-volume measurements.")
+        uploaded = st.file_uploader(
+            "Drag and drop a formatted CSV, TSV, TXT, XLSX, or XLS file here, or click to browse",
+            type=["csv", "tsv", "txt", "xlsx", "xls"],
+        )
+        if uploaded is not None:
+            try:
+                table = parse_uploaded_file(uploaded)
+                st.session_state.table = table
+                st.success(f"Loaded {table.shape[0]} time rows and {table.shape[1]-1} replicate columns.")
+            except Exception as e:
+                st.error(f"Could not parse file: {e}")
 
-with ex_tab:
-    examples = {
-        "Synthetic logistic — clear recovery": "synthetic_logistic.csv",
-        "Synthetic Gompertz — clear recovery": "synthetic_gompertz.csv",
-        "Synthetic hyperbolic-exponential — clear recovery": "synthetic_hyperexp.csv",
-        "Synthetic exponential-linear — clear recovery": "synthetic_exp_linear.csv",
-        "Synthetic three-stage — clear recovery": "synthetic_three_stage.csv",
-        "Ambiguous example — Gompertz vs Logistic": "ambiguous_gompertz_logistic.csv",
-        "Ambiguous example — early Three-stage vs simpler deceleration": "ambiguous_three_stage_gompertz_early.csv",
-    }
-    choice = st.selectbox("Choose example", list(examples.keys()))
-    if st.button("Load selected example"):
-        st.session_state.table = load_example(examples[choice])
-        st.success(f"Loaded {choice}.")
+    elif input_mode == "Paste formatted data":
+        default_text = "time\trep1\trep2\n0\t10\t12\n5\t30\t28\n10\t80\t95"
+        text = st.text_area("Paste table", value=default_text, height=180)
+        if st.button("Use pasted data"):
+            try:
+                table = parse_text_table(text)
+                st.session_state.table = table
+                st.success(f"Loaded {table.shape[0]} time rows and {table.shape[1]-1} replicate columns.")
+            except Exception as e:
+                st.error(f"Could not parse pasted data: {e}")
 
-if st.session_state.table is not None:
-    st.subheader("Data preview")
-    st.dataframe(table_preview(st.session_state.table), use_container_width=True)
-    t_obs, y_obs = flatten_replicate_table(st.session_state.table)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Distinct timepoints", len(np.unique(t_obs)))
-    c2.metric("Total observations", len(y_obs))
-    c3.metric("Replicate columns", st.session_state.table.shape[1]-1)
+    elif input_mode == "Examples":
+        examples = {
+            "Synthetic logistic — clear recovery": "synthetic_logistic.csv",
+            "Synthetic Gompertz — clear recovery": "synthetic_gompertz.csv",
+            "Synthetic hyperbolic-exponential — clear recovery": "synthetic_hyperexp.csv",
+            "Synthetic exponential-linear — clear recovery": "synthetic_exp_linear.csv",
+            "Synthetic three-stage — clear recovery": "synthetic_three_stage.csv",
+            "Ambiguous example — Gompertz vs Logistic": "ambiguous_gompertz_logistic.csv",
+            "Ambiguous example — early Three-stage vs simpler deceleration": "ambiguous_three_stage_gompertz_early.csv",
+        }
+        choice = st.selectbox("Choose example", list(examples.keys()))
+        if st.button("Load selected example"):
+            st.session_state.table = load_example(examples[choice])
+            st.success(f"Loaded {choice}.")
 
-    if st.button("Run all five models", type="primary"):
-        with st.spinner("Fitting all five models. Exponential-linear and Three-stage can take longer."):
-            results = fit_all_models(t_obs, y_obs, objective=objective, seed=int(seed), maxiter=int(maxiter))
-            summary = make_support_summary(results, shifted_time(t_obs), y_obs)
-            sampling = quick_sampling_suggestion(results, t_obs, y_obs, top_delta=float(sampling_delta))
-        st.session_state.results = results
-        st.session_state.summary = summary
-        st.session_state.sampling = sampling
-        st.session_state.objective = objective
-        st.success("Fitting complete.")
-
-if st.session_state.results is not None:
-    results = st.session_state.results
-    summary = st.session_state.summary
-    sampling = st.session_state.sampling
-    table = st.session_state.table
-    objective_used = st.session_state.objective
-
-    st.header("Step 2. Model support")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Best supported", summary.best_model)
-    c2.metric("RMSE-best", summary.rmse_best_model)
-    c3.metric("Confidence", summary.confidence)
-
-    st.info(summary.ambiguity_statement)
-    if summary.rmse_disagrees_with_aicc:
-        st.warning("AICc winner differs from RMSE winner; parsimony affects the conclusion.")
-
-    st.subheader("Ranking table")
-    st.dataframe(result_table(results), use_container_width=True, hide_index=True)
-
-    t1, t2, t3 = st.columns(3)
-    with t1:
-        st.markdown("**Tier 1: comparable support**")
-        if summary.tier1:
-            for m, d in summary.tier1:
-                st.write(f"- {m} (ΔAICc={d:.3g})")
-        else:
-            st.write("None")
-    with t2:
-        st.markdown("**Tier 2: weaker/plausible**")
-        if summary.tier2:
-            for m, d in summary.tier2:
-                st.write(f"- {m} (ΔAICc={d:.3g})")
-        else:
-            st.write("None")
-    with t3:
-        st.markdown("**Tier 3: poorly supported**")
-        if summary.tier3:
-            for m, d in summary.tier3:
-                st.write(f"- {m} (ΔAICc={d:.3g})")
-        else:
-            st.write("None")
-
-    st.header("Step 3. Data limitations and interpretation")
-    st.subheader("Data limitations / identifiability flags")
-    if summary.data_limitations:
-        for item in summary.data_limitations:
-            st.warning(item)
     else:
-        st.success("No data limitations flagged by the current heuristics.")
+        card_markdown(
+            "Raw-spreadsheet preformatter planned for Phase 2",
+            "This path will extract vehicle/control tumor-volume datasets from heterogeneous Excel/CSV files, then let the user review automatic extraction or manually map sheets, groups, time columns, replicate IDs, and model/cell-line labels. For this Phase 1 UI update, use an already formatted table.",
+            tone="neutral",
+        )
+        st.file_uploader(
+            "Drag and drop a raw Excel or CSV file here, or click to browse",
+            type=["csv", "xlsx", "xls"],
+            disabled=True,
+            help="Enabled in the next implementation phase.",
+        )
 
-    st.subheader("Biological interpretation from manuscript/Table 1 classes")
-    specs = make_model_specs()
-    interpret_models = [m for m, _ in summary.tier1] or [results[0].model]
-    for m in interpret_models:
-        rr = next(r for r in results if r.model == m)
-        with st.expander(f"{m} interpretation", expanded=True):
-            st.write(specs[m].interpretation)
-            if rr.warnings:
-                st.markdown("**Model-specific warnings**")
-                for w in rr.warnings:
-                    st.write(f"- {w}")
-    if len(interpret_models) > 1:
-        st.caption("Because more than one model is in Tier 1, interpretation should be conditional rather than assigned to a single mechanism.")
+    if st.session_state.table is not None:
+        table = st.session_state.table
+        t_obs, y_obs = flatten_replicate_table(table)
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Distinct timepoints", len(np.unique(t_obs)))
+        c2.metric("Total observations", len(y_obs))
+        c3.metric("Replicate columns", table.shape[1] - 1)
 
-    st.header("Step 4. Suggested sampling")
-    st.caption("Sampling suggestions are not automatically a statement that more data are required. The guidance level distinguishes required/strongly useful follow-up from optional confirmation.")
-    if sampling and sampling.get("times"):
-        urgency = sampling.get("urgency", "")
-        if urgency == "high":
-            st.warning(sampling.get("urgency_text", "Additional sampling is recommended."))
-        elif urgency in ("moderate", "low"):
-            st.info(sampling.get("urgency_text", "Additional sampling may be useful."))
-        else:
-            st.success(sampling.get("urgency_text", "Additional sampling is optional confirmation."))
-        for line in summarize_sampling_text(sampling):
-            st.write(f"- {line}")
+        with st.expander("Preview formatted data and observed tumor-volume plot", expanded=False):
+            st.dataframe(table_preview(table), use_container_width=True)
+            st.pyplot(plot_observed_data(table), clear_figure=True)
+
+        if st.button("Run all five models", type="primary"):
+            with st.spinner("Fitting all five models. Exponential-linear and Three-stage can take longer."):
+                results = fit_all_models(t_obs, y_obs, objective=objective, seed=int(seed), maxiter=int(maxiter))
+                summary = make_support_summary(results, shifted_time(t_obs), y_obs)
+                sampling = quick_sampling_suggestion(results, t_obs, y_obs, top_delta=float(sampling_delta))
+            st.session_state.results = results
+            st.session_state.summary = summary
+            st.session_state.sampling = sampling
+            st.session_state.objective = objective
+            st.success("Fit complete. Open the Results tab or All outputs tab to review the output.")
+
+with results_tab:
+    if st.session_state.results is None:
+        st.info("Load data in the Data input tab, then run all five models.")
     else:
-        st.write(sampling.get("reason", "No quick sampling suggestion available.") if sampling else "No sampling suggestion available.")
+        results = st.session_state.results
+        summary = st.session_state.summary
+        sampling = st.session_state.sampling
+        table = st.session_state.table
+        objective_used = st.session_state.objective
 
-    with st.expander("Run slower sampling-design calculation", expanded=False):
-        st.write("This is optional. Fixed mode is faster; refit mode simulates future measurements and refits models, so it can take several minutes. Use this when Tier 1 contains multiple models or when the quick heuristic gives a high/moderate guidance level.")
-        if st.button("Run advanced sampling design"):
-            with st.spinner("Running advanced sampling design..."):
-                design_df, model_names = run_advanced_design(
-                    table, results, objective_used, adv_mode, int(adv_nsim), int(adv_refit_iter),
-                    float(sampling_delta), 3, int(seed)
-                )
-            st.write("Top models used for design: " + ", ".join(model_names))
-            st.dataframe(design_df, use_container_width=True, hide_index=True)
+        interpretation, caveat = make_biological_interpretation_text(summary, results)
+        rmse_text = make_rmse_diagnostic(summary)
+        card_body = (
+            f"<strong>Primary supported model:</strong> {summary.best_model}\n"
+            f"<strong>Confidence:</strong> {summary.confidence}\n"
+            f"{rmse_text}\n\n"
+            f"<strong>Biological interpretation:</strong>\n{interpretation}\n\n"
+            f"{caveat}"
+        )
+        card_markdown("Biological interpretation summary", card_body, tone="neutral")
 
-    st.header("Step 5. Plots")
-    fig = plot_fits(table, results, objective_used, sampling=sampling)
-    st.pyplot(fig, clear_figure=True)
-    divfig = plot_top_model_divergence(results, flatten_replicate_table(table)[0], sampling=sampling, top_delta=float(sampling_delta))
-    if divfig is not None:
-        st.pyplot(divfig, clear_figure=True)
+        st.subheader("Main fit plot")
+        fig = plot_fits(table, results, objective_used, sampling=sampling)
+        st.pyplot(fig, clear_figure=True)
 
-    st.header("Step 6. Fitted parameters and equations")
-    st.dataframe(params_table(results), use_container_width=True, hide_index=True)
-    with st.expander("Model equations", expanded=False):
-        st.markdown(r"""
+        st.subheader("Model ranking table")
+        st.markdown("**Primary ranking:** AICc/model support. **RMSE:** fit-error diagnostic, not the main model-selection criterion.")
+        st.dataframe(result_table(results), use_container_width=True, hide_index=True)
+
+        if getattr(summary, "rmse_disagrees_with_aicc", False):
+            card_markdown(
+                "AICc/RMSE disagreement",
+                "<strong>Key point:</strong> The model with the lowest RMSE is not the AICc-supported model. <strong>Interpretation rule:</strong> Treat RMSE as a diagnostic; AICc remains the primary model-support criterion because it penalizes additional model complexity.",
+                tone="warning",
+            )
+
+        st.subheader("Caveats")
+        st.info(summary.ambiguity_statement)
+        if summary.data_limitations:
+            for item in summary.data_limitations:
+                st.warning(item)
+        else:
+            st.success("No data limitations flagged by the current heuristics.")
+
+with all_outputs_tab:
+    if st.session_state.results is None:
+        st.info("Load data in the Data input tab, then run all five models.")
+    else:
+        results = st.session_state.results
+        summary = st.session_state.summary
+        sampling = st.session_state.sampling
+        table = st.session_state.table
+        objective_used = st.session_state.objective
+
+        interpretation, caveat = make_biological_interpretation_text(summary, results)
+        rmse_text = make_rmse_diagnostic(summary)
+        headline, reason, tone = make_sampling_recommendation(summary, sampling)
+
+        card_body = (
+            f"<strong>Primary supported model:</strong> {summary.best_model}\n"
+            f"<strong>Confidence:</strong> {summary.confidence}\n"
+            f"{rmse_text}\n\n"
+            f"<strong>Biological interpretation:</strong>\n{interpretation}\n\n"
+            f"{caveat}"
+        )
+        card_markdown("Biological interpretation summary", card_body, tone="neutral")
+
+        st.subheader("Main fit plot")
+        st.pyplot(plot_fits(table, results, objective_used, sampling=sampling), clear_figure=True)
+
+        st.subheader("Model ranking table")
+        st.markdown("**Primary ranking:** AICc/model support. **RMSE:** fit-error diagnostic, not the main model-selection criterion.")
+        st.dataframe(result_table(results), use_container_width=True, hide_index=True)
+
+        card_markdown("Sampling design recommendation", f"{headline}\n\n{reason}", tone=tone)
+        if sampling and sampling.get("times"):
+            st.markdown("**Suggested follow-up sampling:**")
+            for line in summarize_sampling_text(sampling):
+                st.write(f"- {line}")
+        else:
+            st.markdown(f"**Sampling note:** {sampling.get('reason', 'No quick sampling suggestion available.') if sampling else 'No sampling suggestion available.'}")
+
+        st.subheader("Caveats and data limitations")
+        st.info(summary.ambiguity_statement)
+        if summary.data_limitations:
+            for item in summary.data_limitations:
+                st.warning(item)
+        else:
+            st.success("No data limitations flagged by the current heuristics.")
+
+        st.subheader("Fitted parameters")
+        st.dataframe(params_table(results), use_container_width=True, hide_index=True)
+
+        with st.expander("Observed input data and plot", expanded=False):
+            st.dataframe(table_preview(table), use_container_width=True)
+            st.pyplot(plot_observed_data(table), clear_figure=True)
+
+with sampling_tab:
+    if st.session_state.results is None:
+        st.info("Run model fitting first; sampling recommendations depend on the fitted model-support summary.")
+    else:
+        results = st.session_state.results
+        summary = st.session_state.summary
+        sampling = st.session_state.sampling
+        table = st.session_state.table
+        objective_used = st.session_state.objective
+
+        headline, reason, tone = make_sampling_recommendation(summary, sampling)
+        card_markdown("Sampling design recommendation", f"{headline}\n\n{reason}", tone=tone)
+
+        st.subheader("Quick sampling suggestion")
+        if sampling and sampling.get("times"):
+            urgency = sampling.get("urgency", "")
+            if urgency == "high":
+                st.warning(sampling.get("urgency_text", "Additional sampling is recommended."))
+            elif urgency in ("moderate", "low"):
+                st.info(sampling.get("urgency_text", "Additional sampling may be useful."))
+            else:
+                st.success(sampling.get("urgency_text", "Additional sampling is optional confirmation."))
+            for line in summarize_sampling_text(sampling):
+                st.write(f"- {line}")
+        else:
+            st.write(sampling.get("reason", "No quick sampling suggestion available.") if sampling else "No sampling suggestion available.")
+
+        with st.expander("Run slower sampling-design calculation", expanded=False):
+            st.markdown("**Use this when needed:** fixed mode is faster; refit mode simulates future measurements and refits models, so it can take several minutes. **Run refit mode** when model support is ambiguous or when sampling decisions matter experimentally.")
+            if st.button("Run advanced sampling design"):
+                with st.spinner("Running advanced sampling design..."):
+                    design_df, model_names = run_advanced_design(
+                        table,
+                        results,
+                        objective_used,
+                        adv_mode,
+                        int(adv_nsim),
+                        int(adv_refit_iter),
+                        float(sampling_delta),
+                        3,
+                        int(seed),
+                    )
+                st.write("Top models used for design: " + ", ".join(model_names))
+                st.dataframe(design_df, use_container_width=True, hide_index=True)
+
+        st.subheader("Future divergence among top competing models")
+        divfig = plot_top_model_divergence(
+            results,
+            flatten_replicate_table(table)[0],
+            sampling=sampling,
+            top_delta=float(sampling_delta),
+        )
+        if divfig is not None:
+            st.pyplot(divfig, clear_figure=True)
+        else:
+            st.caption("No divergence plot available for the current fitted result.")
+
+with details_tab:
+    if st.session_state.results is None:
+        st.info("Run model fitting first to view parameter estimates and technical details.")
+    else:
+        results = st.session_state.results
+        summary = st.session_state.summary
+
+        st.subheader("Fitted parameters")
+        st.dataframe(params_table(results), use_container_width=True, hide_index=True)
+
+        st.subheader("Support tiers")
+        t1, t2, t3 = st.columns(3)
+        with t1:
+            card_body = "\n".join([f"- {m} (ΔAICc={_fmt_delta(d)})" for m, d in summary.tier1]) or "None"
+            card_markdown("Tier 1: comparable support", card_body, tone="success")
+        with t2:
+            card_body = "\n".join([f"- {m} (ΔAICc={_fmt_delta(d)})" for m, d in summary.tier2]) or "None"
+            card_markdown("Tier 2: weaker/plausible", card_body, tone="neutral")
+        with t3:
+            card_body = "\n".join([f"- {m} (ΔAICc={_fmt_delta(d)})" for m, d in summary.tier3]) or "None"
+            card_markdown("Tier 3: poorly supported", card_body, tone="warning")
+
+        st.subheader("Model-specific interpretation and warnings")
+        specs = make_model_specs()
+        interpret_models = [m for m, _ in summary.tier1] or [results[0].model]
+        for m in interpret_models:
+            rr = next(r for r in results if r.model == m)
+            with st.expander(f"{m} interpretation", expanded=False):
+                st.write(specs[m].interpretation)
+                if rr.warnings:
+                    st.markdown("**Model-specific warnings**")
+                    for w in rr.warnings:
+                        st.write(f"- {w}")
+
+        with st.expander("Model equations", expanded=False):
+            st.markdown(r'''
 **Logistic:**  \(N(t)=C/[1+(C/N_0-1)e^{-kt}]\)
 
 **Gompertz:**  \(N(t)=N_0\exp[b(1-e^{-kt})]\)
@@ -470,19 +687,48 @@ if st.session_state.results is not None:
 **Exponential-linear:**  \(dq/dt=k/N(t)\), \(N(t)=N_0M_0(q(t))\).
 
 **Three-stage:**  \(dq/dt=k[1-(N/K)^r]/N(t)\), \(N(t)=N_0M_0(q(t))\).
-""")
+''')
 
-    st.download_button(
-        "Download ranking CSV",
-        result_table(results).to_csv(index=False).encode("utf-8"),
-        file_name="model_ranking.csv",
-        mime="text/csv",
-    )
-    st.download_button(
-        "Download parameter CSV",
-        params_table(results).to_csv(index=False).encode("utf-8"),
-        file_name="model_parameters.csv",
-        mime="text/csv",
-    )
-else:
-    st.info("Load data, then press 'Run all five models'.")
+        st.subheader("Downloads")
+        st.download_button(
+            "Download ranking CSV",
+            result_table(results).to_csv(index=False).encode("utf-8"),
+            file_name="model_ranking.csv",
+            mime="text/csv",
+        )
+        st.download_button(
+            "Download parameter CSV",
+            params_table(results).to_csv(index=False).encode("utf-8"),
+            file_name="model_parameters.csv",
+            mime="text/csv",
+        )
+
+with about_tab:
+    st.subheader("About this tool")
+    st.markdown(r'''
+This tool implements a local Streamlit interface for fitting and comparing five candidate tumor-growth models. The intended use is exploratory model support: which curve class is best supported by the observed control/vehicle tumor-volume data, which alternatives remain plausible, and what additional sampling could help distinguish competing growth patterns.
+
+### Candidate models fit by default
+
+1. **Logistic** — saturating growth; if interpreted as polymorphic, compatible with frequency-dependent growth under a shared external resource.
+2. **Gompertz** — decelerating growth; often interpreted as more consistent with monomorphic/clonally converged growth or quiescence/proliferation switching.
+3. **Hyperbolic-exponential** — polymorphic independent Malthusian clones with truncated-exponential growth-rate distribution; dormancy-like slow phase followed by rapid expansion.
+4. **Exponential-linear** — polymorphic frequency-dependent F-model with uniformly shared external resource; phenomenologically close to Simeoni-style exponential-to-linear growth.
+5. **Three-stage** — exponential-like → linear-like → saturation, using the same F-model/truncated-exponential structure with a bounded resource term.
+
+### How to interpret output
+
+AICc/model support is the primary ranking criterion. RMSE is shown as a fit-error diagnostic. A model with lower RMSE may still be less supported if the improvement is not enough to justify the additional complexity.
+
+The result is not a definitive biological diagnosis. It is a model-support summary: primary supported model, confidence, comparable alternatives, data limitations, and conditional biological interpretation. If multiple models are in Tier 1, the data are not sufficient to assign a single mechanism.
+
+### Sampling suggestions
+
+The fast suggestion is heuristic: it projects top competing models forward and identifies future times where they separate most on log-volume scale. The slower sampling-design option simulates future measurements and can refit models; it is more appropriate when model support is ambiguous or sampling decisions matter experimentally.
+
+### Reference
+
+**Full reference:** Kareva, I., & Karev, G. (2018). *From Experiment to Theory: What Can We Learn from Growth Curves?* Bulletin of Mathematical Biology, 80, 151–174.
+
+**Paper link:** https://doi.org/10.1007/s11538-017-0347-5
+''')
